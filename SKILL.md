@@ -35,7 +35,9 @@ Write the prompt to a file in the scratchpad, then:
   ...; names case-insensitive, symlink targets and hard links too). Everything else is readable,
   `.git/` and dependency trees (`node_modules`, `.venv`, ...) included - the user wants Neon to
   see the whole code base (2026-12-12); inside those trees secret-looking names are not hidden,
-  except a `.git/config` that carries credentials. (agy asks before reading `.git`, so the wrapper
+  except a `.git/config` that carries credentials. Neon cannot run `git`: when it asks for
+  history, a diff or a command's output, get it yourself and send it with `resume` (user
+  decision 2026-12-12). (agy asks before reading `.git`, so the wrapper
   adds an allow rule for each `.git` directory; live-checked on 1.5.29.) `--hide PATH` (repeatable) hides
   more, e.g. raw data dumps the question does not need (`--hide raw_dumps`); hides are
   remembered for the thread. The scan runs at the start of each call: a secret file created

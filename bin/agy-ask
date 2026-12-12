@@ -71,7 +71,8 @@ PREAMBLE = (
     "writes, edits, shell commands, MCP tools and URL fetches are denied, and so are secret "
     "files (.env, keys) - do not try them. The rest of the workspace is open to you, .git and "
     "dependency directories included. Do not change anything. Answer in your reply text. If you need something you cannot "
-    "read, say what and why.\n\n")
+    "read or get yourself - git history, a diff, a command's output, a file outside the "
+    "workspace - say exactly what and why: Claude will send it in the next message.\n\n")
 
 
 def die(msg, code=2):
