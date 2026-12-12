@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""agy-ask - ask the Antigravity CLI (Gemini Neon) for a second opinion from Claude Code.
+
+    agy-ask new --dir DIR [--title T] [--model M] [--hide PATH ...] [--timeout SEC] [--out DIR] PROMPT_FILE
+    agy-ask resume CONVERSATION_ID --dir DIR [--title T] [--hide PATH ...] [--timeout SEC] [--out DIR] PROMPT_FILE
+
+agy runs in DIR (it may read the project) and is read-only, enforced by agy's own permission
+rules passed with --settings: no file writes, no commands, no MCP, no URL fetches, no reads
+outside DIR. Secret-looking files in DIR (.env*, keys, .secrets/, .git ...), dependency and
+cache trees (node_modules, .venv ...) and every --hide path are denied for reading; hides are
+remembered for the thread. Web search (search_web) cannot be denied by agy's rules; the queries
+are listed in the summary.
+
+Prints `out_dir: ...`, a summary, then the answer. Exit codes: 0 ok, 1 agy failed or no
+answer, 2 usage error, 75 BUSY (another call uses the conversation), 124 timed out,
+128+N interrupted by signal N.
+
+Inside Herdr (HC_TERMINAL_SOCKET set, `hc` in PATH) the call also gets a sub-terminal of the
+calling agent, named after --title, that shows what was asked, what agy is doing and what it
+answered. It only watches the call's out_dir; ending it (`hc kill`, the sidebar) stops the
+call. --no-herdr or AGY_ASK_HERDR=0 turns it off; if it cannot be opened, the call runs the same.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from pathlib import Path
+
+DEFAULT_MODEL = "gemini-4-neon-high"
+DEFAULT_TIMEOUT = 1200            # seconds; the wrapper stops agy after that
+FALLBACK_GRACE = 120              # agy's own --print-timeout is this much longer
+MAX_PROMPT = 120_000              # bytes; the prompt travels in one argv string
+KEEP_RUNS_DAYS = 14
+STATE = Path.home() / ".cache" / "agy-ask"
+THREADS, LOCKS, RUNS = STATE / "threads", STATE / "locks", STATE / "runs"
+ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
+HERDR_SOCKET_ENV = "HC_TERMINAL_SOCKET"
+HERDR_SWITCH_ENV = "AGY_ASK_HERDR"   # "0": never open a Herdr sub-terminal
+VIEW_ARG = "__view"
+
+# Directory names (case-insensitive) denied as a whole and not scanned: secret stores and
+# dependency/cache trees. File names (case-insensitive) denied one by one.
+SECRET_DIRS = {".git", ".secrets", "secrets", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+               ".password-store", ".vault"}
+BULK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache",
+             ".tox", ".ruff_cache", ".terraform"}
+SECRET_FILE = re.compile(
+    r"^(\.env.*|.+\.env|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf"
+    r"|\.git-credentials|\.htpasswd|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*"
+    r"|.+\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|tfstate|tfstate\.backup|tfvars|tfvars\.json)"
+    r"|credentials.*|.*secret.*\.(json|ya?ml|txt|env|ini|toml)"
+    r"|service[-_]?account.*\.json|application_default_credentials\.json|kubeconfig.*)$", re.I)
+HOME_SECRETS = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".config/gh",
+                ".codex/auth.json", ".gemini", ".git-credentials", ".pgpass"]
+
+PREAMBLE = (
+    "[agy-ask] Another coding agent (Claude Code) is consulting you for a second opinion. "
+    "You are read-only by policy: you may read and search files in this workspace, but file "
+    "writes, edits, shell commands, MCP tools and URL fetches are denied, and so are secret "
+    "files - do not try them. Answer in your reply text. If you need something you cannot "
+    "read, say what and why.\n\n")
+
+
+def die(msg, code=2):
+    print(f"agy-ask: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def write_atomic(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def with_target(path):
+    """The path and what it resolves to, if different (agy checks the resolved path)."""
+    real = os.path.realpath(path)
+    return [path] if real == path else [path, real]
+
+
+def canonical(path):
+    """path with every component spelled as on disk (macOS file systems ignore case, agy's
+    path rules do not)."""
+    cur = Path(path.anchor)
+    for part in path.parts[1:]:
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return path
+        if part not in names:
+            match = [n for n in names if n.lower() == part.lower()
+                     and os.path.samefile(cur / n, cur / part)]
+            if len(match) == 1:
+                part = match[0]
+        cur = cur / part
+    return cur
+
+
+def scan(root):
+    """(secret paths, bulk dirs) under root to deny for reading; directories as a whole."""
+    secrets, bulk, protected, linked = [], [], set(), []
+
+    def unreadable(exc):          # cannot list it - cannot check it, so deny it whole
+        if exc.filename and os.path.abspath(exc.filename) != os.path.abspath(root):
+            secrets.append(exc.filename)
+
+    for d, dirs, files in os.walk(root, onerror=unreadable):
+        keep = []
+        for name in dirs:
+            low = name.lower()
+            if low in SECRET_DIRS:
+                secrets += with_target(os.path.join(d, name))
+            elif low in BULK_DIRS:
+                bulk += with_target(os.path.join(d, name))
+            else:
+                keep.append(name)
+        dirs[:] = keep
+        for f in files:
+            path = os.path.join(d, f)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                st = None
+            if SECRET_FILE.match(f):
+                secrets += with_target(path)
+                if st and st.st_nlink > 1:
+                    protected.add((st.st_dev, st.st_ino))
+            elif st and st.st_nlink > 1:
+                linked.append((path, (st.st_dev, st.st_ino)))
+    # hard links to a secret file under another name
+    secrets += [path for path, key in linked if key in protected]
+    return sorted(set(secrets)), sorted(set(bulk))
+
+
+def outside_paths(root):
+    """Every entry next to root and next to each of its ancestors, i.e. the whole filesystem
+    except the path down to root. In headless mode agy cuts the whole turn off (empty answer)
+    when a read needs a permission prompt, as a read outside the workspace does; an explicit
+    deny only fails that one tool call, so reads outside root are denied up front."""
+    paths, unlisted, cur = [], [], Path(root)
+    real_root = os.path.realpath(root)
+    while cur.parent != cur:
+        try:
+            names = os.listdir(cur.parent)
+        except OSError:
+            names = []
+            unlisted.append(str(cur.parent))
+        for n in names:
+            if n == cur.name:
+                continue
+            try:
+                if os.path.samefile(cur.parent / n, cur):
+                    continue
+            except OSError:
+                pass
+            # A link to an ancestor of root (/tmp -> /private/tmp): agy checks resolved paths,
+            # so denying it would deny root itself. What it leads to is denied by real path.
+            target = os.path.realpath(cur.parent / n)
+            if real_root == target or real_root.startswith(target.rstrip(os.sep) + os.sep):
+                continue
+            paths.append(str(cur.parent / n))
+        cur = cur.parent
+    return paths, unlisted
+
+
+def build_settings(root, hide):
+    secrets, bulk = scan(root)
+    home = Path.home()
+    outside, unlisted = outside_paths(root)
+    extra = [str(home / p) for p in HOME_SECRETS] + outside
+    deny = ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+    deny += [f"read_file({p})" for p in secrets + bulk + hide + extra]
+    settings = {"agentMode": "", "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False, "permissions": {"deny": deny}}
+    return settings, secrets, bulk, unlisted
+
+
+def prune_runs():
+    cutoff = time.time() - KEEP_RUNS_DAYS * 86400
+    try:
+        entries = list(RUNS.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        try:
+            if p.name.startswith("run-") and p.is_dir() and p.stat().st_mtime < cutoff:
+                shutil.rmtree(p)
+        except OSError:
+            pass
+
+
+def parse_events(path):
+    info = {"conversation_id": None, "model": None, "result": None, "searches": [],
+            "denied": [], "failed": [], "unknown_events": set(), "bad_lines": 0}
+    searches = {}
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return info
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                info["bad_lines"] += 1
+                continue
+            if not isinstance(e, dict):
+                info["bad_lines"] += 1
+                continue
+            ev = e.get("event")
+            if ev == "init":
+                info["conversation_id"] = e.get("conversation_id") or info["conversation_id"]
+                info["model"] = (e.get("init") or {}).get("model") or info["model"]
+            elif ev == "result":
+                info["result"] = e.get("result") or {}
+                info["conversation_id"] = info["result"].get("conversation_id") or info["conversation_id"]
+            elif ev == "step_update":
+                su = e.get("step_update") or {}
+                if su.get("step_type") != "tool":
+                    continue
+                name = su.get("tool_name") or "?"
+                ti = su.get("tool_info") or {}
+                params = ti.get("parameters") or {}
+                if name == "search_web":
+                    key = su.get("step_index", len(searches))
+                    if params.get("query") or key not in searches:
+                        searches[key] = params.get("query") or searches.get(key) or ""
+                if su.get("state") == "ERROR":
+                    target = (params.get("Path") or params.get("CommandLine") or params.get("Url")
+                              or params.get("query") or "")
+                    item = f"{name} {str(target)[:120]}".strip()
+                    msg = str((ti.get("error") or {}).get("message") or "")
+                    if "Permission denied" in msg or "permission check failed" in msg:
+                        info["denied"].append(item)
+                    else:
+                        info["failed"].append(f"{item}: {msg[:100]}" if msg else item)
+            elif ev:
+                info["unknown_events"].add(ev)
+    info["searches"] = [q or "(query unknown)" for q in searches.values()]
+    return info
+
+
+class Stop:
+    sig = None
+
+
+def on_signal(signum, _frame):
+    if Stop.sig is None:
+        Stop.sig = signum
+
+
+def kill_group(proc):
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return True
+        try:
+            proc.wait(wait)
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return False
+
+
+def rel(root, paths, limit=8):
+    names = [os.path.relpath(p, root) if p.startswith(str(root) + os.sep) else p for p in paths]
+    return ", ".join(names[:limit]) + (" ..." if len(names) > limit else "")
+
+
+# ---------------------------------------------------------------- Herdr screen
+#
+# Inside Herdr the call gets a sub-terminal that shows it to a person: what was asked, what agy
+# is doing, what it answered. The terminal only watches this call's out_dir; agy itself is run
+# by the calling process exactly as without Herdr. Killing the terminal stops the call.
+
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i",
+    "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
+    "у": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "",
+    "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def one_line(text, limit):
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def call_title(given, prompt):
+    """What this call is about, for people: --title, else the prompt's first line."""
+    title = one_line(given, 100)
+    if title:
+        return title
+    for line in prompt.splitlines()[:50]:
+        line = one_line(line.strip().lstrip("#>*-").strip(), 100)
+        if line:
+            return line
+    return ""
+
+
+def terminal_name(title, suffix):
+    """A Herdr terminal name (1-32 of a-z 0-9 - _) that says what the call is about."""
+    text = "".join(_TRANSLIT.get(ch, ch) for ch in title.lower())
+    slug = re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:22].strip("-")
+    return f"agy-{slug}-{suffix}" if slug else f"agy-{suffix}"
+
+
+def span(seconds):
+    s = int(seconds)
+    return f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m"
+
+
+def proc_start(pid):
+    """Start time of process pid; "" if there is none; None if ps could not tell."""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                           errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    st = p.stdout.strip()
+    if st:
+        return st
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return ""
+    except OSError:
+        return None
+    return None
+
+
+def herdr_hc():
+    """`hc` when this process runs inside Herdr and may use it, else None."""
+    if os.environ.get(HERDR_SWITCH_ENV, "").strip() == "0":
+        return None
+    sock = os.environ.get(HERDR_SOCKET_ENV)
+    if not sock or not os.path.exists(sock):
+        return None
+    return shutil.which("hc")
+
+
+def start_viewer(hc, out, cwd, view):
+    """Opens the Herdr sub-terminal for this call. (address, name) or (None, why not). The
+    call does not depend on it: without a terminal it runs the same, just unseen."""
+    name = terminal_name(view["title"], out.name[-4:].lower().replace("_", "0"))
+    name = re.sub(r"[^a-z0-9_-]", "0", name)
+    try:
+        write_atomic(out / "view.json", json.dumps(view))
+        p = subprocess.run([hc, "run", "--bg", "--json", "--no-notify", "--name", name, "--cwd", cwd,
+                            "--", sys.executable, "-I", str(Path(__file__).resolve()), VIEW_ARG, str(out)],
+                           capture_output=True, text=True, errors="replace", timeout=10)
+        reply = json.loads(p.stdout)
+        if p.returncode == 0 and isinstance(reply, dict) and isinstance(reply.get("address"), str):
+            return reply["address"], name
+        err = reply.get("error") if isinstance(reply, dict) else None
+        return None, one_line((err.get("message") if isinstance(err, dict) else err) or p.stdout or p.stderr, 200)
+    except subprocess.TimeoutExpired:
+        return None, "`hc run` did not answer in 10 s"
+    except (OSError, ValueError) as exc:
+        return None, one_line(exc, 200)
+
+
+class Screen:
+    """Draws one call in its Herdr sub-terminal from the files in out_dir."""
+
+    COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
+
+    def __init__(self, out, view):
+        self.out_dir, self.view = out, view
+        self.fh, self.buf = None, b""
+        self.live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+        try:
+            self.width = max(40, min(shutil.get_terminal_size((100, 40)).columns, 100))
+        except (OSError, ValueError):
+            self.width = 100
+        self.status_up = False
+        self.started = time.monotonic() - max(0.0, time.time() - float(view.get("started") or time.time()))
+        self.doing, self.since, self.last_tick = "starting agy", time.monotonic(), 0.0
+        self.pending = ""          # a finished message not printed yet (see flush)
+        self.texts = {}            # step index -> answer text so far
+        self.tools = {}            # step index -> what the running tool is doing
+
+    def paint(self, style, text):
+        if not self.live or "NO_COLOR" in os.environ:
+            return text
+        return "\x1b[{}m{}\x1b[0m".format(";".join(self.COLORS[s] for s in style.split()), text)
+
+    def out(self, line=""):
+        if self.status_up:
+            sys.stdout.write("\r\x1b[2K")
+            self.status_up = False
+        print(line, flush=True)
+
+    def rule(self, label):
+        self.out(self.paint("bold", f"── {label} " + "─" * max(3, self.width - len(label) - 4)))
+
+    def wrap(self, text, indent="  ", limit=0):
+        rows = []
+        for raw in str(text or "").expandtabs(4).splitlines():
+            lead = raw[: len(raw) - len(raw.lstrip())][:24]
+            rows.extend(textwrap.wrap(raw, self.width - len(indent), subsequent_indent=lead,
+                                      break_long_words=True, break_on_hyphens=False) or [""])
+        if limit and len(rows) > limit:
+            tail = max(3, limit // 6)
+            rows = rows[: limit - tail] + [f"… {len(rows) - limit} more lines …"] + rows[-tail:]
+        return [indent + r for r in rows]
+
+    def stamp(self):
+        return self.paint("dim", time.strftime("%H:%M:%S"))
+
+    def set_doing(self, what):
+        self.doing, self.since = what, time.monotonic()
+
+    def tick(self):
+        """Redraws the one-line "what it is doing now" at the bottom."""
+        now = time.monotonic()
+        if not (self.live and self.doing) or now - self.last_tick < 1:
+            return
+        self.last_tick = now
+        limit = self.view.get("timeout")
+        text = (f"… {self.doing} {span(now - self.since)} · total {span(now - self.started)}"
+                + (f" of {span(limit)}" if limit else ""))
+        sys.stdout.write("\r\x1b[2K" + self.paint("yellow", text[: self.width - 1]))
+        sys.stdout.flush()
+        self.status_up = True
+
+    def short_path(self, path):
+        root = str(self.view.get("dir") or "")
+        path = str(path)
+        return path[len(root) + 1:] if root and path.startswith(root + os.sep) else path
+
+    def header(self):
+        v = self.view
+        title = v.get("title") or "(no title)"
+        if self.live:
+            sys.stdout.write(f"\x1b]2;agy · {one_line(title, 80)}\x07")
+        self.rule("agy (Gemini Neon) · " + one_line(title, self.width - 28))
+        rows = []
+        if v.get("caller"):
+            who, info = [v["caller"]], None
+            try:
+                p = subprocess.run([v.get("hc") or "hc", "get", v["caller"], "--json"], capture_output=True,
+                                   text=True, errors="replace", timeout=5)
+                info = json.loads(p.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if isinstance(info, dict):
+                labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+                who += [str(x) for x in (info.get("title"), labels.get("where")) if x]
+            rows.append(("asked by", " · ".join(who)))
+        if v.get("conversation"):
+            rows.append(("thread", f"{v['conversation']} · continued" + (f", call {v['call']}" if v.get("call") else "")))
+        else:
+            rows.append(("thread", "new"))
+        rows.append(("model", f"{v.get('model')} · read-only" + (f" · timeout {span(v['timeout'])}" if v.get("timeout") else "")))
+        rows.append(("directory", str(v.get("dir"))))
+        if v.get("hidden"):
+            rows.append(("hidden", v["hidden"]))
+        rows.append(("files", str(self.out_dir)))
+        for key, value in rows:
+            self.out(f"{self.paint('dim', key.ljust(10))}{value}")
+        try:
+            text = (self.out_dir / "prompt.md").read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            text = f"(could not read the prompt: {exc})"
+        if text.startswith(PREAMBLE):
+            text = text[len(PREAMBLE):]
+        text = text.strip()
+        count = len(text.splitlines())
+        self.rule(f"prompt · {count} line{'s' if count != 1 else ''}")
+        for row in self.wrap(text, limit=150):
+            self.out(row)
+        self.rule("work")
+
+    def poll(self):
+        if self.fh is None:
+            try:
+                self.fh = open(self.out_dir / "events.jsonl", "rb")
+            except OSError:
+                self.tick()
+                return
+        self.buf += self.fh.read()
+        *lines, self.buf = self.buf.split(b"\n")
+        for raw in lines:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                try:
+                    self.show(e)
+                except Exception:  # noqa: BLE001 - one odd event must not end the display
+                    pass
+        self.tick()
+
+    def tool_text(self, name, params):
+        params = params if isinstance(params, dict) else {}
+        if name == "read_file" and params.get("Path"):
+            text = "read " + self.short_path(params["Path"])
+            if params.get("StartLine") or params.get("EndLine"):
+                text += f":{params.get('StartLine', 1)}-{params.get('EndLine', '')}"
+            return text
+        if name == "search_web":
+            return "web search: " + one_line(params.get("query"), 200)
+        parts = [f"{k}={one_line(self.short_path(val), 80)}" for k, val in list(params.items())[:3]]
+        return f"{name} " + ", ".join(parts)
+
+    def flush(self, final=None):
+        """Prints the message held back. The stream cuts the last message short and the result
+        carries it whole, so that one is left to the answer block."""
+        text, self.pending = self.pending.strip(), ""
+        if not text or (final is not None and final.strip().startswith(text[:200])):
+            return
+        self.out(f"{self.stamp()} " + self.paint("green bold", "agy:"))
+        for row in self.wrap(text, limit=400):
+            self.out(row)
+
+    def show(self, e):
+        ev = e.get("event")
+        if ev == "init":
+            self.out(f"{self.stamp()} conversation {e.get('conversation_id')}")
+            self.set_doing("thinking")
+            return
+        if ev == "result":
+            res = e.get("result") if isinstance(e.get("result"), dict) else {}
+            self.flush(str(res.get("response") or ""))
+            self.doing = ""
+            self.out(f"{self.stamp()} " + self.paint("dim", f"agy finished: {res.get('status')}, "
+                                                     f"{res.get('num_turns', '?')} turn(s), {span(time.monotonic() - self.started)}"))
+            return
+        su = e.get("step_update") if isinstance(e.get("step_update"), dict) else None
+        if ev != "step_update" or su is None:
+            return
+        kind, state, idx = su.get("step_type"), su.get("state"), su.get("step_index")
+        if kind == "agent_response":
+            if state == "ACTIVE":
+                self.texts[idx] = self.texts.get(idx, "") + str(su.get("text_delta") or "")
+                if self.texts[idx] and not self.doing.startswith("writing"):
+                    self.set_doing("writing")
+            else:
+                self.flush()
+                self.pending = self.texts.pop(idx, "")
+                self.set_doing("thinking")
+        elif kind == "tool":
+            self.flush()
+            ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            what = self.tool_text(su.get("tool_name") or "?", ti.get("parameters"))
+            if state == "ACTIVE":
+                self.tools[idx] = what
+                self.set_doing(one_line(what, 60))
+                return
+            self.tools.pop(idx, None)
+            if state == "ERROR":
+                msg = str((ti.get("error") or {}).get("message") or "")
+                if "Permission denied" in msg or "permission check failed" in msg:
+                    self.out(f"{self.stamp()} " + self.paint("yellow", f"{what} - denied by the read-only policy"))
+                else:
+                    self.out(f"{self.stamp()} " + self.paint("red", f"{what} - failed: " + one_line(msg, 200)))
+            else:
+                note = one_line(ti.get("output"), 80) if isinstance(ti.get("output"), str) else ""
+                self.out(f"{self.stamp()} " + self.paint("cyan", what) + (self.paint("dim", f" · {note}") if note else ""))
+            self.set_doing(one_line(next(iter(self.tools.values())), 60) if self.tools else "thinking")
+        elif kind == "subagent" and state == "ACTIVE":
+            self.flush()
+            info = su.get("subagent_info") if isinstance(su.get("subagent_info"), dict) else {}
+            for sub in (info.get("subagents") or [])[:5]:
+                if isinstance(sub, dict):
+                    self.out(f"{self.stamp()} " + self.paint("cyan", f"subagent: {sub.get('role') or sub.get('type_name')}"))
+                    for row in self.wrap(sub.get("initial_prompt"), indent="    ", limit=6):
+                        self.out(self.paint("dim", row))
+            self.set_doing("waiting for a subagent")
+        elif kind == "checkpoint":
+            self.out(f"{self.stamp()} " + self.paint("dim", "context checkpoint"))
+
+    def result(self, summary, answer):
+        self.doing = ""
+        self.rule("result")
+        for l in summary.splitlines():
+            if l.startswith("status:"):
+                l = self.paint("green bold" if l.startswith("status: SUCCESS") else "red bold", l)
+            elif l.startswith(("error:", "stderr:", "denied")):
+                l = self.paint("red", l)
+            elif l.startswith("warning:"):
+                l = self.paint("yellow", l)
+            self.out(l)
+        self.rule("answer")
+        for row in self.wrap(answer.strip() or "(no answer)", limit=400):
+            self.out(row)
+
+
+def view(out_arg):
+    """Runs in the Herdr sub-terminal: shows the call that owns out_dir until it ends. Ending
+    this terminal (hc kill, the sidebar) stops that call."""
+    out = Path(out_arg)
+    try:
+        info = json.loads((out / "view.json").read_text(encoding="utf-8"))
+        caller = (int(info["pid"]), str(info["pid_start"]))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"agy-ask: cannot show this call: {exc}")
+        return 1
+    stop = [0]
+
+    def on_stop(signum, _frame):
+        stop[0] = stop[0] or signum
+
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, on_stop)
+
+    def running():
+        """Is the calling agy-ask still there? None: cannot tell."""
+        st = proc_start(caller[0])
+        return None if st is None or not caller[1] else st == caller[1]
+
+    screen = Screen(out, info)
+    try:
+        screen.header()
+    except Exception as exc:  # noqa: BLE001 - the work log is still worth showing
+        print(f"agy-ask: {info.get('title')} ({exc})", flush=True)
+    summary = out / "summary.txt"
+    last_check, gone_since = time.monotonic(), None
+    while not summary.exists():
+        if stop[0]:
+            if running():  # only a process proven to be that call
+                try:
+                    os.kill(caller[0], signal.SIGTERM)
+                    screen.out(screen.paint("red", "this terminal was ended: the call was told to stop"))
+                except OSError:
+                    pass
+            return 128 + stop[0]
+        screen.poll()
+        now = time.monotonic()
+        if now - last_check >= 2:
+            last_check = now
+            if running() is False:
+                gone_since = gone_since or now
+                if now - gone_since > 4:
+                    screen.poll()
+                    screen.out(screen.paint("red", f"the agy-ask call (pid {caller[0]}) ended without a summary; "
+                                                   f"its files are in {out}"))
+                    return 1
+        time.sleep(0.5)
+    screen.poll()
+    screen.flush()
+    try:
+        text = summary.read_text(encoding="utf-8", errors="replace")
+        answer = (out / "answer.md").read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        screen.out(f"could not read the result: {exc}")
+        return 1
+    screen.result(text, answer)
+    return 0 if "\nstatus: SUCCESS" in "\n" + text else 1
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == VIEW_ARG:
+        return view(sys.argv[2])
+    ap = argparse.ArgumentParser(prog="agy-ask", description=__doc__.split("\n")[0])
+    ap.add_argument("mode", choices=["new", "resume"])
+    ap.add_argument("rest", nargs="+", help="[CONVERSATION_ID] PROMPT_FILE")
+    ap.add_argument("--dir", required=True, help="project directory agy runs in (read-only)")
+    ap.add_argument("--model", help=f"new threads only (default {DEFAULT_MODEL})")
+    ap.add_argument("--hide", action="append", default=[], metavar="PATH",
+                    help="extra file or directory agy must not read (repeatable)")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds")
+    ap.add_argument("--out", help="parent directory for the run's out_dir")
+    ap.add_argument("--title", help="what this call is about, in a few words: names the Herdr "
+                                    "sub-terminal and heads its screen (default: the prompt's first line)")
+    ap.add_argument("--no-herdr", action="store_true",
+                    help="no Herdr sub-terminal for this call (also: AGY_ASK_HERDR=0)")
+    a = ap.parse_intermixed_args()
+
+    if a.mode == "new":
+        if len(a.rest) != 1:
+            die("usage: agy-ask new --dir DIR PROMPT_FILE")
+        conv, prompt_file = None, a.rest[0]
+    else:
+        if len(a.rest) != 2:
+            die("usage: agy-ask resume CONVERSATION_ID --dir DIR PROMPT_FILE")
+        conv, prompt_file = a.rest
+        if not ID_RE.match(conv):
+            die(f"not a conversation id: {conv!r}")
+        if a.model:
+            die("--model applies to new threads only; a resumed thread keeps its model")
+    if a.timeout < 30:
+        die("--timeout must be at least 30 seconds")
+
+    found = shutil.which("agy")
+    if not found:
+        die("agy not found in PATH (install the Antigravity CLI)", 1)
+    agy = os.path.abspath(found)
+    root = Path(a.dir).expanduser().resolve()
+    if not root.is_dir():
+        die(f"--dir is not a directory: {root}")
+    root = canonical(root)
+    try:
+        os.listdir(root)
+    except OSError as exc:
+        die(f"cannot list --dir (so cannot find its secret files): {exc}")
+    home = canonical(Path.home().resolve())
+    if root == home or root in home.parents or any(
+            os.path.samefile(root, x) for x in [home, *home.parents]):
+        die(f"--dir {root} is the home directory or above it; point it at a project")
+    if any(part.lower() in SECRET_DIRS for part in root.parts):
+        die(f"--dir {root} is inside a secret or .git directory")
+    try:
+        prompt = Path(prompt_file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read prompt file: {exc}")
+    if not prompt.strip():
+        die("prompt file is empty")
+    if "\0" in prompt:
+        die("prompt contains a NUL character")
+    if len(prompt.encode()) > MAX_PROMPT:
+        die(f"prompt is over {MAX_PROMPT} bytes; put the material in files under --dir and "
+            "point agy at them")
+    hide = []
+    for h in a.hide:
+        p = Path(h).expanduser()
+        p = p if p.is_absolute() else root / p
+        if not (p.exists() or p.is_symlink()):
+            die(f"--hide path does not exist: {p}")
+        hide.append(str(p.absolute()))
+    out_parent = Path(a.out).expanduser().resolve() if a.out else RUNS
+    near = out_parent
+    while not near.exists():
+        near = near.parent
+    near = canonical(near.resolve())
+    if near == root or root in near.parents or any(
+            os.path.samefile(x, root) for x in [near, *near.parents]):
+        die("--out must be outside --dir (agy could read the run files)")
+
+    for d in (STATE, THREADS, LOCKS, RUNS):
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # A resumed thread: take its lock first, then check its record (made by agy-ask after the
+    # call that created the thread had finished, so a thread still in its first call is unknown).
+    meta, model, lock_fh = None, a.model or DEFAULT_MODEL, None
+    if conv:
+        lock_fh = open(LOCKS / f"{conv}.lock", "a")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"BUSY: another agy-ask call is using conversation {conv}; wait for it")
+            return 75
+        try:
+            meta = json.loads((THREADS / f"{conv}.json").read_text())
+            if (not isinstance(meta, dict) or not isinstance(meta.get("dir"), str)
+                    or not isinstance(meta.get("model"), str)
+                    or not isinstance(meta.get("hide"), list)
+                    or not all(isinstance(x, str) for x in meta["hide"])):
+                raise ValueError
+        except (OSError, ValueError):
+            die(f"no agy-ask record for conversation {conv} (unknown, still in its first call, "
+                "or made outside agy-ask); start a new thread")
+        if meta["dir"] != str(root):
+            die(f"thread {conv} was started in {meta['dir']}, not {root}; "
+                "resume it with the same --dir or start a new thread")
+        model = meta["model"]
+        hide = sorted(set(hide) | set(meta["hide"]))
+
+    prune_runs()
+    out_parent.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"run-{time.strftime('%Y%m%d-%H%M%S')}-", dir=out_parent))
+    print(f"out_dir: {out}", flush=True)
+
+    # hides are stored as given and resolved on every call (a symlink may have changed)
+    targets = {t for h in hide for t in with_target(h)}
+    targets = {str(canonical(Path(t))) if os.path.exists(t) else t for t in targets}
+    hide_targets = sorted(targets | set(meta.get("hide_targets") or [] if meta else []))
+    denied_hide = sorted(set(hide) | set(hide_targets))
+    if conv:          # persist added hides now: a killed wrapper must not lose them
+        write_atomic(THREADS / f"{conv}.json", json.dumps(
+            dict(meta, hide=hide, hide_targets=hide_targets)))
+    settings, secrets, bulk, unlisted = build_settings(str(root), denied_hide)
+    full_prompt = prompt if conv else PREAMBLE + prompt
+    write_atomic(out / "prompt.md", full_prompt)
+    write_atomic(out / "settings.json", json.dumps(settings, indent=1))
+    cmd = [agy, "--print=" + full_prompt, "--output-format", "stream-json",
+           "--disable-slash-commands", "--model", model,
+           # fallback in case this wrapper dies without stopping agy
+           "--print-timeout", f"{a.timeout + FALLBACK_GRACE}s",
+           "--settings", str(out / "settings.json")]
+    if conv:
+        cmd += ["--conversation", conv]
+
+    hidden = (f"{len(secrets)} secret path(s)" + (f" ({rel(root, secrets)})" if secrets else "")
+              + (f", {len(bulk)} dependency/cache dir(s)" if bulk else "")
+              + (f", --hide: {rel(root, hide)}" if hide else ""))
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    hc = None if a.no_herdr else herdr_hc()
+    if hc:
+        calls = meta.get("calls") if meta else None
+        addr, note = start_viewer(hc, out, str(root), {
+            "title": call_title(a.title, prompt), "caller": os.environ.get("HC_TERMINAL_ID"), "hc": hc,
+            "conversation": conv, "call": calls + 1 if isinstance(calls, int) else None, "model": model,
+            "dir": str(root), "timeout": a.timeout, "hidden": hidden, "started": time.time(),
+            "pid": os.getpid(), "pid_start": proc_start(os.getpid()) or ""})
+        if addr:
+            print(f"herdr: this call is shown in terminal {addr} ({note}); peek at it in the sidebar, "
+                  f"`hc kill {addr}` stops the call", flush=True)
+        else:
+            print(f"warning: no Herdr terminal for this call ({note}); it runs the same", flush=True)
+    if Stop.sig is not None:
+        return 128 + Stop.sig
+    started = time.monotonic()
+    deadline = started + a.timeout
+    timed_out, rc = False, None
+    with open(out / "events.jsonl", "wb") as ev_fh, open(out / "stderr.txt", "wb") as err_fh:
+        try:
+            # agy inherits the lock fd, so the conversation stays locked while agy runs even if
+            # this wrapper is killed
+            proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=ev_fh,
+                                    stderr=err_fh, start_new_session=True,
+                                    pass_fds=(lock_fh.fileno(),) if lock_fh else ())
+        except OSError as exc:
+            die(f"cannot start agy: {exc}" + (" (prompt too long for one argument; shorten it "
+                "or put the material in files under --dir)" if exc.errno == 7 else ""),
+                2 if exc.errno == 7 else 1)
+        while True:
+            try:
+                rc = proc.wait(0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if Stop.sig is not None or time.monotonic() > deadline:
+                timed_out = Stop.sig is None
+                if not kill_group(proc):
+                    print(f"warning: agy (pid {proc.pid}) did not exit after SIGKILL")
+                rc = proc.returncode
+                break
+    elapsed = time.monotonic() - started
+
+    info = parse_events(out / "events.jsonl")
+    res = info["result"] or {}
+    cid = info["conversation_id"] or conv
+    answer = res.get("response") or ""
+    write_atomic(out / "answer.md", answer)
+    try:
+        err = (out / "stderr.txt").read_text(errors="replace").strip()
+    except OSError:
+        err = ""
+    status = res.get("status") or "NO RESULT"
+    if timed_out:
+        status = "TIMEOUT"
+    elif status == "SUCCESS" and not answer.strip():
+        # agy reports SUCCESS with an empty answer when a tool call needed a permission prompt
+        # that headless mode cannot show: the turn was cut off there.
+        status = "STOPPED AT A PERMISSION PROMPT" if "cannot prompt" in err else "EMPTY ANSWER"
+
+    # Record the thread once its call is over, whatever the outcome, so it can be resumed.
+    if cid and ID_RE.match(cid) and (conv is None or cid == conv):
+        old = meta or {}
+        write_atomic(THREADS / f"{cid}.json", json.dumps({
+            "dir": str(root), "model": old.get("model") or info["model"] or model,
+            "hide": hide, "hide_targets": hide_targets,
+            "calls": (old.get("calls") if isinstance(old.get("calls"), int) else 0) + 1,
+            "created": old.get("created") or now(), "last": now()}))
+
+    lines = [f"conversation_id: {cid or 'UNKNOWN'}",
+             f"status: {status}" + (f" ({res.get('finished_reason')})" if res.get("finished_reason") else ""),
+             f"model: {info['model'] or model}   dir: {root}",
+             f"time: {elapsed:.0f} s   turns: {res.get('num_turns', '?')}"]
+    u = res.get("usage") or {}
+    if u:
+        lines.append("tokens: in {input_tokens} (cached {cache_read_tokens}), out {output_tokens}, "
+                     "thinking {thinking_tokens}".format(**{k: u.get(k, "?") for k in (
+                         "input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens")}))
+    lines.append(f"hidden from agy: {hidden}")
+    if info["searches"]:
+        lines.append("web searches: " + "; ".join(repr(q) for q in info["searches"]))
+    if info["denied"]:
+        lines.append(f"denied by policy ({len(info['denied'])}): " + "; ".join(info["denied"][:8])
+                     + (" ..." if len(info["denied"]) > 8 else ""))
+    if info["failed"]:
+        lines.append(f"tool errors ({len(info['failed'])}): " + "; ".join(info["failed"][:5])
+                     + (" ..." if len(info["failed"]) > 5 else ""))
+    if unlisted:
+        lines.append("warning: could not list " + ", ".join(unlisted) + " - reads there are "
+                     "not pre-denied and would cut the turn off at a permission prompt")
+    if info["unknown_events"]:
+        lines.append("note: unknown events: " + ", ".join(sorted(info["unknown_events"])))
+    if info["bad_lines"]:
+        lines.append(f"warning: {info['bad_lines']} unparsable event line(s)")
+    for ln in err.splitlines()[:6]:
+        lines.append(f"stderr: {ln[:300]}")
+    if timed_out:
+        lines.append(f"error: no result within {a.timeout} s; agy was stopped")
+    elif Stop.sig is not None:
+        lines.append(f"error: interrupted by signal {Stop.sig}; agy was stopped")
+    elif rc != 0:
+        lines.append(f"error: agy exited with code {rc}")
+    if answer and status != "SUCCESS":
+        lines.append("warning: the answer below may be incomplete")
+    summary = "\n".join(lines)
+    write_atomic(out / "summary.txt", summary + "\n")
+    print(summary)
+    print("--- answer ---")
+    print(answer if answer else "(no answer)")
+
+    if Stop.sig is not None:
+        return 128 + Stop.sig
+    if timed_out:
+        return 124
+    return 0 if (rc == 0 and status == "SUCCESS") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
