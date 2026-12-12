@@ -31,9 +31,12 @@ Write the prompt to a file in the scratchpad, then:
   `--dir` may be under `/tmp` or another linked path (a scratchpad copy of a project): the
   wrapper works with the real path.
 - Hidden automatically (the summary lists them, all rules are in `out_dir/settings.json`):
-  secret files in `--dir` (`.env*`, keys, `*.pem`, `credentials*`, `*.tfvars`, `.secrets/`,
-  `.git/`, ...; names case-insensitive, symlink targets and hard links too) and dependency/cache trees
-  (`node_modules`, `.venv`, `__pycache__`, `.terraform`, ...). `--hide PATH` (repeatable) hides
+  only secret files in `--dir` (`.env*`, keys, `*.pem`, `credentials*`, `*.tfvars`, `.secrets/`,
+  ...; names case-insensitive, symlink targets and hard links too). Everything else is readable,
+  `.git/` and dependency trees (`node_modules`, `.venv`, ...) included - the user wants Neon to
+  see the whole code base (2026-12-12); inside those trees secret-looking names are not hidden,
+  except a `.git/config` that carries credentials. (agy asks before reading `.git`, so the wrapper
+  adds an allow rule for each `.git` directory; live-checked on 1.5.29.) `--hide PATH` (repeatable) hides
   more, e.g. raw data dumps the question does not need (`--hide raw_dumps`); hides are
   remembered for the thread. The scan runs at the start of each call: a secret file created
   during the call is not hidden, and neither is a hard link to a file inside a hidden directory

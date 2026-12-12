@@ -6,9 +6,9 @@
 
 agy runs in DIR (it may read the project) and is read-only, enforced by agy's own permission
 rules passed with --settings: no file writes, no commands, no MCP, no URL fetches, no reads
-outside DIR. Secret-looking files in DIR (.env*, keys, .secrets/, .git ...), dependency and
-cache trees (node_modules, .venv ...) and every --hide path are denied for reading; hides are
-remembered for the thread. Web search (search_web) cannot be denied by agy's rules; the queries
+outside DIR. Secret-looking files in DIR (.env*, keys, .secrets/ ...) and every --hide path are
+denied for reading; hides are remembered for the thread. Everything else in DIR is readable,
+.git and dependency trees (node_modules, .venv ...) included. Web search (search_web) cannot be denied by agy's rules; the queries
 are listed in the summary.
 
 Prints `out_dir: ...`, a summary, then the answer. Exit codes: 0 ok, 1 agy failed or no
@@ -46,18 +46,22 @@ HERDR_SOCKET_ENV = "HC_TERMINAL_SOCKET"
 HERDR_SWITCH_ENV = "AGY_ASK_HERDR"   # "0": never open a Herdr sub-terminal
 VIEW_ARG = "__view"
 
-# Directory names (case-insensitive) denied as a whole and not scanned: secret stores and
-# dependency/cache trees. File names (case-insensitive) denied one by one.
-SECRET_DIRS = {".git", ".secrets", "secrets", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+# Directory names (case-insensitive) denied as a whole and not scanned: secret stores.
+# File names (case-insensitive) denied one by one. .git and dependency/cache trees are
+# readable (user decision 2026-12-12: agy must see the whole code base) and not scanned for
+# secret-looking names: there such names are library code, not secrets. The one exception is
+# a .git/config that carries credentials.
+SECRET_DIRS = {".secrets", "secrets", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
                ".password-store", ".vault"}
-BULK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache",
-             ".tox", ".ruff_cache", ".terraform"}
+OPEN_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache",
+             ".tox", ".ruff_cache"}
 SECRET_FILE = re.compile(
     r"^(\.env.*|.+\.env|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf"
     r"|\.git-credentials|\.htpasswd|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*"
     r"|.+\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|tfstate|tfstate\.backup|tfvars|tfvars\.json)"
     r"|credentials.*|.*secret.*\.(json|ya?ml|txt|env|ini|toml)"
     r"|service[-_]?account.*\.json|application_default_credentials\.json|kubeconfig.*)$", re.I)
+GIT_CREDENTIALS = re.compile(r"://[^/@\s]+:[^/@\s]+@|extraheader|helper\s*=\s*store", re.I)
 HOME_SECRETS = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".config/gh",
                 ".codex/auth.json", ".gemini", ".git-credentials", ".pgpass"]
 
@@ -65,7 +69,8 @@ PREAMBLE = (
     "[agy-ask] Another coding agent (Claude Code) is consulting you for a second opinion. "
     "You are read-only by policy: you may read and search files in this workspace, but file "
     "writes, edits, shell commands, MCP tools and URL fetches are denied, and so are secret "
-    "files - do not try them. Answer in your reply text. If you need something you cannot "
+    "files (.env, keys) - do not try them. The rest of the workspace is open to you, .git and "
+    "dependency directories included. Do not change anything. Answer in your reply text. If you need something you cannot "
     "read, say what and why.\n\n")
 
 
@@ -119,8 +124,9 @@ def canonical(path):
 
 
 def scan(root):
-    """(secret paths, bulk dirs) under root to deny for reading; directories as a whole."""
-    secrets, bulk, protected, linked = [], [], set(), []
+    """(secret paths under root to deny for reading, directories as a whole; .git directories,
+    which agy would ask about and so need an explicit allow)."""
+    secrets, gits, protected, linked = [], [], set(), []
 
     def unreadable(exc):          # cannot list it - cannot check it, so deny it whole
         if exc.filename and os.path.abspath(exc.filename) != os.path.abspath(root):
@@ -132,8 +138,16 @@ def scan(root):
             low = name.lower()
             if low in SECRET_DIRS:
                 secrets += with_target(os.path.join(d, name))
-            elif low in BULK_DIRS:
-                bulk += with_target(os.path.join(d, name))
+            elif low in OPEN_DIRS:
+                if low == ".git":
+                    gits += with_target(os.path.join(d, name))
+                    config = os.path.join(d, name, "config")
+                    try:
+                        with open(config, encoding="utf-8", errors="replace") as f:
+                            if GIT_CREDENTIALS.search(f.read()):
+                                secrets += with_target(config)
+                    except OSError:
+                        pass
             else:
                 keep.append(name)
         dirs[:] = keep
@@ -151,7 +165,7 @@ def scan(root):
                 linked.append((path, (st.st_dev, st.st_ino)))
     # hard links to a secret file under another name
     secrets += [path for path, key in linked if key in protected]
-    return sorted(set(secrets)), sorted(set(bulk))
+    return sorted(set(secrets)), sorted(set(gits))
 
 
 def outside_paths(root):
@@ -186,15 +200,17 @@ def outside_paths(root):
 
 
 def build_settings(root, hide):
-    secrets, bulk = scan(root)
+    secrets, gits = scan(root)
     home = Path.home()
     outside, unlisted = outside_paths(root)
     extra = [str(home / p) for p in HOME_SECRETS] + outside
     deny = ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-    deny += [f"read_file({p})" for p in secrets + bulk + hide + extra]
+    deny += [f"read_file({p})" for p in secrets + hide + extra]
     settings = {"agentMode": "", "toolPermission": "request-review",
-                "allowNonWorkspaceAccess": False, "permissions": {"deny": deny}}
-    return settings, secrets, bulk, unlisted
+                "allowNonWorkspaceAccess": False,
+                # agy asks before reading .git, and a question ends a headless turn; deny wins
+                "permissions": {"deny": deny, "allow": [f"read_file({p})" for p in gits]}}
+    return settings, secrets, unlisted
 
 
 def prune_runs():
@@ -751,7 +767,7 @@ def main():
             os.path.samefile(root, x) for x in [home, *home.parents]):
         die(f"--dir {root} is the home directory or above it; point it at a project")
     if any(part.lower() in SECRET_DIRS for part in root.parts):
-        die(f"--dir {root} is inside a secret or .git directory")
+        die(f"--dir {root} is inside a secret directory")
     try:
         prompt = Path(prompt_file).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -821,7 +837,7 @@ def main():
     if conv:          # persist added hides now: a killed wrapper must not lose them
         write_atomic(THREADS / f"{conv}.json", json.dumps(
             dict(meta, hide=hide, hide_targets=hide_targets)))
-    settings, secrets, bulk, unlisted = build_settings(str(root), denied_hide)
+    settings, secrets, unlisted = build_settings(str(root), denied_hide)
     full_prompt = prompt if conv else PREAMBLE + prompt
     write_atomic(out / "prompt.md", full_prompt)
     write_atomic(out / "settings.json", json.dumps(settings, indent=1))
@@ -834,7 +850,6 @@ def main():
         cmd += ["--conversation", conv]
 
     hidden = (f"{len(secrets)} secret path(s)" + (f" ({rel(root, secrets)})" if secrets else "")
-              + (f", {len(bulk)} dependency/cache dir(s)" if bulk else "")
               + (f", --hide: {rel(root, hide)}" if hide else ""))
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, on_signal)

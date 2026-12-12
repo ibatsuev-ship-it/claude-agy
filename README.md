@@ -6,7 +6,8 @@ opinion on a plan, an architecture or a disputed conclusion - only when the user
 `agy` is called through the wrapper `bin/agy-ask`, never directly: without settings `agy -p`
 edits files and runs commands with no prompt. The wrapper makes the call read-only with agy's
 own permission rules (no writes, no commands, no MCP, no URL fetches, no reads outside the
-project directory), hides secret-looking files and dependency trees, keeps one conversation per
+project directory), hides secret-looking files (the rest of the project, `.git` and dependency
+trees included, stays readable), keeps one conversation per
 task flow (`new` / `resume`, with a per-conversation lock) and prints a summary before the
 answer. How Claude uses it is in `SKILL.md`.
 
