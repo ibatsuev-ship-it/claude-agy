@@ -336,23 +336,19 @@ def span(seconds):
     return f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m"
 
 
-def proc_start(pid):
-    """Start time of process pid; "" if there is none; None if ps could not tell."""
+def call_running(out):
+    """Is the agy-ask that owns out_dir still running? It holds a lock on `call.lock` there
+    for as long as it lives (agy does not inherit it), so while the lock is held the pid in
+    view.json is that process and nothing else. None: cannot tell."""
     try:
-        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                           errors="replace", timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    st = p.stdout.strip()
-    if st:
-        return st
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return ""
+        with open(out / "call.lock", "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
     except OSError:
         return None
-    return None
 
 
 def herdr_hc():
@@ -376,14 +372,24 @@ def start_viewer(hc, out, cwd, view):
                             "--", sys.executable, "-I", str(Path(__file__).resolve()), VIEW_ARG, str(out)],
                            capture_output=True, text=True, errors="replace", timeout=10)
         reply = json.loads(p.stdout)
-        if p.returncode == 0 and isinstance(reply, dict) and isinstance(reply.get("address"), str):
+        if (p.returncode == 0 and isinstance(reply, dict) and isinstance(reply.get("address"), str)
+                and reply["address"]):
+            # Only a terminal the caller knows about may stop the call (see view()).
+            write_atomic(out / "view.on", reply["address"])
             return reply["address"], name
         err = reply.get("error") if isinstance(reply, dict) else None
-        return None, one_line((err.get("message") if isinstance(err, dict) else err) or p.stdout or p.stderr, 200)
+        why = one_line((err.get("message") if isinstance(err, dict) else err) or p.stdout or p.stderr, 200)
     except subprocess.TimeoutExpired:
-        return None, "`hc run` did not answer in 10 s"
+        why = "`hc run` did not answer in 10 s"
     except (OSError, ValueError) as exc:
-        return None, one_line(exc, 200)
+        why = one_line(exc, 200)
+    # Herdr may have started the terminal all the same: tell it to step aside. It could not
+    # stop the call anyway: that takes `view.on`, written only for a confirmed launch.
+    try:
+        write_atomic(out / "view.off", "")
+    except OSError:
+        pass
+    return None, why
 
 
 class Screen:
@@ -620,40 +626,58 @@ def view(out_arg):
     out = Path(out_arg)
     try:
         info = json.loads((out / "view.json").read_text(encoding="utf-8"))
-        caller = (int(info["pid"]), str(info["pid_start"]))
+        caller = int(info["pid"])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"agy-ask: cannot show this call: {exc}")
         return 1
-    stop = [0]
+    off = out / "view.off"   # the caller could not confirm this terminal and runs without it
+    confirmed = out / "view.on"   # the caller knows this terminal: ending it may stop the call
+    summary = out / "summary.txt"
+    stop, told = [0], [False]
+
+    def running():
+        return call_running(out)
 
     def on_stop(signum, _frame):
+        # Herdr kills a terminal within a second, so the call is told to stop right here -
+        # unless it is already over (its summary is written) or never confirmed this terminal.
+        if (not stop[0] and confirmed.exists() and not off.exists() and not summary.exists()
+                and running()):
+            try:
+                os.kill(caller, signal.SIGTERM)
+                told[0] = True
+            except OSError:
+                pass
         stop[0] = stop[0] or signum
 
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, on_stop)
-
-    def running():
-        """Is the calling agy-ask still there? None: cannot tell."""
-        st = proc_start(caller[0])
-        return None if st is None or not caller[1] else st == caller[1]
+    if off.exists():
+        print("agy-ask: the call runs without this terminal (its launch was not confirmed)")
+        return 0
 
     screen = Screen(out, info)
     try:
         screen.header()
     except Exception as exc:  # noqa: BLE001 - the work log is still worth showing
         print(f"agy-ask: {info.get('title')} ({exc})", flush=True)
-    summary = out / "summary.txt"
     last_check, gone_since = time.monotonic(), None
     while not summary.exists():
         if stop[0]:
-            if running():  # only a process proven to be that call
-                try:
-                    os.kill(caller[0], signal.SIGTERM)
-                    screen.out(screen.paint("red", "this terminal was ended: the call was told to stop"))
-                except OSError:
-                    pass
+            try:
+                screen.out(screen.paint("red", "this terminal was ended: " + (
+                    "the call was told to stop" if told[0] else "the call was NOT told to stop (it is over, "
+                    "or it could not be identified)")))
+            except Exception:  # noqa: BLE001 - the terminal is going away
+                pass
             return 128 + stop[0]
-        screen.poll()
+        if off.exists():
+            screen.out("the call goes on without this terminal (its launch was not confirmed)")
+            return 0
+        try:
+            screen.poll()
+        except Exception:  # noqa: BLE001 - display only; keep watching for the end
+            pass
         now = time.monotonic()
         if now - last_check >= 2:
             last_check = now
@@ -661,7 +685,7 @@ def view(out_arg):
                 gone_since = gone_since or now
                 if now - gone_since > 4:
                     screen.poll()
-                    screen.out(screen.paint("red", f"the agy-ask call (pid {caller[0]}) ended without a summary; "
+                    screen.out(screen.paint("red", f"the agy-ask call (pid {caller}) ended without a summary; "
                                                    f"its files are in {out}"))
                     return 1
         time.sleep(0.5)
@@ -815,19 +839,30 @@ def main():
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, on_signal)
     hc = None if a.no_herdr else herdr_hc()
+    call_lock = None
+    if hc:
+        try:  # held until this process ends: how the terminal knows the call is still this pid
+            call_lock = open(out / "call.lock", "a")
+            fcntl.flock(call_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            hc = None
+            print("warning: no Herdr terminal for this call (could not lock call.lock); it runs the same",
+                  flush=True)
     if hc:
         calls = meta.get("calls") if meta else None
         addr, note = start_viewer(hc, out, str(root), {
             "title": call_title(a.title, prompt), "caller": os.environ.get("HC_TERMINAL_ID"), "hc": hc,
             "conversation": conv, "call": calls + 1 if isinstance(calls, int) else None, "model": model,
             "dir": str(root), "timeout": a.timeout, "hidden": hidden, "started": time.time(),
-            "pid": os.getpid(), "pid_start": proc_start(os.getpid()) or ""})
+            "pid": os.getpid()})
         if addr:
             print(f"herdr: this call is shown in terminal {addr} ({note}); peek at it in the sidebar, "
                   f"`hc kill {addr}` stops the call", flush=True)
         else:
             print(f"warning: no Herdr terminal for this call ({note}); it runs the same", flush=True)
     if Stop.sig is not None:
+        print(f"conversation_id: {conv or 'UNKNOWN'}\nstatus: NO RESULT\n"
+              f"error: interrupted by signal {Stop.sig} before agy started; nothing ran")
         return 128 + Stop.sig
     started = time.monotonic()
     deadline = started + a.timeout
@@ -856,6 +891,7 @@ def main():
                 rc = proc.returncode
                 break
     elapsed = time.monotonic() - started
+    stopped = Stop.sig          # a signal that arrives after agy has ended changes nothing
 
     info = parse_events(out / "events.jsonl")
     res = info["result"] or {}
@@ -912,8 +948,8 @@ def main():
         lines.append(f"stderr: {ln[:300]}")
     if timed_out:
         lines.append(f"error: no result within {a.timeout} s; agy was stopped")
-    elif Stop.sig is not None:
-        lines.append(f"error: interrupted by signal {Stop.sig}; agy was stopped")
+    elif stopped is not None:
+        lines.append(f"error: interrupted by signal {stopped}; agy was stopped")
     elif rc != 0:
         lines.append(f"error: agy exited with code {rc}")
     if answer and status != "SUCCESS":
@@ -924,8 +960,8 @@ def main():
     print("--- answer ---")
     print(answer if answer else "(no answer)")
 
-    if Stop.sig is not None:
-        return 128 + Stop.sig
+    if stopped is not None:
+        return 128 + stopped
     if timed_out:
         return 124
     return 0 if (rc == 0 and status == "SUCCESS") else 1

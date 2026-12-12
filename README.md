@@ -11,8 +11,30 @@ task flow (`new` / `resume`, with a per-conversation lock) and prints a summary 
 answer. How Claude uses it is in `SKILL.md`.
 
 Inside Herdr every call also gets a sub-terminal that shows a person what
-was asked (the whole prompt), what agy is doing and what it answered; ending that terminal stops
-the call.
+was asked (the prompt; a very long one is shown by its start and end), what agy is doing and what it answered; ending that terminal stops
+the call. The terminal only watches the call, so nothing depends on it: `--no-herdr` or
+`AGY_ASK_HERDR=0` turns it off.
+
+Herdr picks a terminal's icon from the program that runs in it, and here that is Python (on
+macOS the process is named `Python`). To get the Antigravity icon, add this to
+`~/.config/herdr-app/programs.json` (merge by hand into an existing file; checked on macOS):
+
+```json
+{ "programs": { "antigravity": { "match": ["agy-ask"] } }, "interpreters": ["Python"] }
+```
+
+With `Python` listed as an interpreter Herdr looks at the script's name; ordinary Python scripts
+keep the Python icon.
+
+## Files
+
+```
+SKILL.md       how Claude calls the wrapper and reads its output
+bin/agy-ask    the wrapper (Python, standard library only)
+```
+
+State is kept in `~/.cache/agy-ask/`: `threads/` (directory, model and hides of each
+conversation), `locks/`, `runs/` (prompt, settings, events, answer and summary of each call).
 
 ## Requirements
 
@@ -53,3 +75,6 @@ Expected: `status: SUCCESS` and a one-sentence answer. Run files are kept in
   `--hide` for the rest.
 - Web search (`search_web`) cannot be denied by agy's rules; the wrapper lists the queries.
 - The secret scan runs at the start of a call; see `SKILL.md` for its limits.
+- Reads outside the project directory are denied by listing everything next to it and next to
+  each of its parents. The list is built again on every call, new or resumed, and is long for a
+  directory with very many neighbours (`settings.json` in the run directory shows it).

@@ -26,8 +26,10 @@ Write the prompt to a file in the scratchpad, then:
 
 - `--dir` - agy runs there and may **read** the project (files, search). It cannot write, edit,
   run commands, use MCP or fetch URLs, and cannot read outside `--dir` (symlinks included): agy's
-  own permission rules enforce it (`--settings`, verified live on agy 1.5.25). The home
-  directory and its parents are refused.
+  own permission rules enforce it (`--settings`, verified live on agy 1.5.25; reads inside
+  and denials outside `--dir` again on 1.5.29). The home directory and its parents are refused.
+  `--dir` may be under `/tmp` or another linked path (a scratchpad copy of a project): the
+  wrapper works with the real path.
 - Hidden automatically (the summary lists them, all rules are in `out_dir/settings.json`):
   secret files in `--dir` (`.env*`, keys, `*.pem`, `credentials*`, `*.tfvars`, `.secrets/`,
   `.git/`, ...; names case-insensitive, symlink targets and hard links too) and dependency/cache trees
@@ -49,11 +51,14 @@ Write the prompt to a file in the scratchpad, then:
 
 When `HC_TERMINAL_SOCKET` is set, the wrapper opens a Herdr sub-terminal under this session and
 prints `herdr: this call is shown in terminal tN` after `out_dir`. The user sees there who
-asked, the thread, the model, the whole prompt, every file agy reads, its messages, a live
-"doing now" line and the result - so write the prompt so that a person can follow it. The
-terminal only watches the call: agy is still run by the wrapper, and the summary, answer and
-exit codes are the same. Ending the terminal (`hc kill tN`, the sidebar) stops the call:
-`status: ERROR (interrupted)`, exit 143. Do not `hc kill` or `hc rm` these terminals unless the
+asked, the thread, the model, the prompt (over 150 screen lines: its start and end), every file
+agy reads, its messages, a live "doing now" line and the result - so write the prompt so that a
+person can follow it. The terminal only watches the call: agy is still run by the wrapper, and
+the summary, answer and exit codes are the same. Ending the terminal (`hc kill tN`, the
+sidebar) while the call runs tells the wrapper to stop it: exit 143 and `error: interrupted by
+signal 15`, normally with `status: ERROR (interrupted)`; if agy had already finished, the
+status and the answer are the finished ones; if agy had not started yet, `status: NO RESULT`
+and `nothing ran`. Ending it after the summary is written changes nothing. Do not `hc kill` or `hc rm` these terminals unless the
 user asks. `--no-herdr` (or `AGY_ASK_HERDR=0`) turns the terminal off; `warning: no Herdr
 terminal for this call` means it could not be opened and the call ran unseen.
 
@@ -106,10 +111,17 @@ Exit codes: 0 ok, 1 agy failed or no result, 2 usage error, 75 BUSY, 124 timed o
 
 - Wrapper: `~/.claude/skills/agy/bin/agy-ask` (stdlib Python); `~/.claude/bin/agy-ask` is a
   symlink to it.
+- Source: https://github.com/ibatsuev-ship-it/claude-agy (this file, the wrapper, a README). If
+  the installed skill is a plain copy and not a clone, carry changes over to the repository.
 - State: `~/.cache/agy-ask/` - `threads/<id>.json` (dir, model, calls), `locks/`, `runs/`.
 - The Herdr terminal runs `agy-ask __view <out_dir>` (class `Screen`): it reads `view.json`,
-  `prompt.md`, `events.jsonl`, then `summary.txt` and `answer.md`. It reports no agent status
-  (OSC 7501) on purpose: that would make each call an agent of its own in Herdr.
+  `prompt.md`, `events.jsonl`, then `summary.txt` and `answer.md`. It knows the call is alive by
+  the lock the wrapper holds on `call.lock` in `out_dir`, and signals the wrapper's pid only
+  then, only before `summary.txt` exists and only if `view.on` is there - the wrapper writes it
+  when Herdr confirmed the launch. `view.off` means the launch was not confirmed: such a
+  terminal exits when it sees the file and cannot stop the call. It reports no agent status
+  (OSC 7501) on purpose: that would make each call an agent of its own in Herdr. Its icon in
+  the sidebar comes from `~/.config/herdr-app/programs.json` (README, "Inside Herdr" part).
 - Without settings, `agy -p` runs in `auto` mode and edits files and runs commands with no
   prompt; `--sandbox` and `--mode plan` do not prevent writes. Never call `agy` directly for a
   consultation - always through the wrapper.
